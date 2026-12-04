@@ -19,6 +19,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"neconnectbridge/internal/browser"
 )
 
 // ErrNoDigest は、配布物の照合値が配られていないときに返す。
@@ -90,6 +92,7 @@ func Fetch(ctx context.Context, client *http.Client, base string) (*Manifest, er
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
+	browser.Apply(req, "", browser.API)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -242,6 +245,7 @@ func Download(ctx context.Context, client *http.Client, base string, rel Release
 	if err != nil {
 		return err
 	}
+	browser.Apply(req, "", browser.Document)
 	resp, err := client.Do(req)
 	if err != nil {
 		return err

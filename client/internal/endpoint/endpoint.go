@@ -12,13 +12,15 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"neconnectbridge/internal/browser"
 )
 
 // ErrUnavailable は、そのブリッジがこの受け口を持っていないことを表す。
 // 道筋を変えても答えは変わらないので、この先の試行を打ち切る目印になる。
 var ErrUnavailable = errors.New("this bridge does not offer this stream")
 
-const UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+const UserAgent = browser.UserAgent
 
 // NewSessionID は、この接続だけの目印を作る。
 func NewSessionID() string {
@@ -75,6 +77,15 @@ func Request(ctx context.Context, method, base, sid, op string, body io.Reader) 
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", UserAgent)
+	browser.Apply(req, endpointOrigin(base), browser.API)
 	return req, nil
+}
+
+// endpointOrigin は、受け口の URL から scheme://host を取り出す。
+func endpointOrigin(base string) string {
+	u, err := url.Parse(base)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
 }

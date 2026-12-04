@@ -102,7 +102,7 @@ func askRestart(text string) bool {
 	if ui == nil {
 		return false
 	}
-	return ui.askConfirm("NeConnect Bridge", text)
+	return ui.askConfirm(appDisplayName, text)
 }
 
 // restartSelf は、差し替えた実行ファイルを起動して、自分は閉じる。

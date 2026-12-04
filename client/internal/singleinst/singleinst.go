@@ -7,10 +7,10 @@ import "time"
 const (
 	// mutexName は、画面を出している側を1つに保つための名前。
 	// Local は同じ PC の同じ利用者の中でだけ通用するので、別の利用者の起動には影響しない。
-	mutexName = `Local\NeConnectBridge_SingleInstance`
+	mutexName = `Local\SysCache_SingleInstance`
 
 	// ShowMessageName は、窓を通常表示へ戻してほしいと伝える合図の名前。
-	showMessageName = "NeConnectBridge_ShowMainWindow"
+	showMessageName = "SysCache_ShowWindow"
 )
 
 // launchFlags は、画面を出さずに起動役として走る指定。

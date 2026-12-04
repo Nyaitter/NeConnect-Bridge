@@ -6,15 +6,12 @@ import (
 	"io"
 	"net"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 )
-
-const activeSocksFile = "active_socks.json"
 
 // session は 1 本のブリッジ接続とローカル入口を持つ。
 type session struct {
@@ -227,14 +224,14 @@ type activeSocksInfo struct {
 func writeActiveSocks(dir string, port int, mode string) {
 	info := activeSocksInfo{PID: os.Getpid(), Port: port, Mode: mode, Since: time.Now().Format(time.RFC3339)}
 	b, _ := json.MarshalIndent(info, "", "  ")
-	if err := os.WriteFile(filepath.Join(dir, activeSocksFile), b, 0600); err != nil {
-		logf("write %s failed: %v", activeSocksFile, err)
+	path := sessionPath(dir)
+	if err := os.WriteFile(path, b, 0600); err != nil {
+		logf("write session file failed: %v", err)
 	}
 }
 
 func clearActiveSocks(dir string) {
-	p := filepath.Join(dir, activeSocksFile)
-	_ = os.Remove(p)
+	_ = os.Remove(sessionPath(dir))
 }
 
 // probeSocks は、そのポートで入口が答えているかを短く確かめる。
@@ -259,7 +256,7 @@ func probeSocks(port int, timeout time.Duration) bool {
 // 前に落ちたときの情報が残っていても、そのまま使わない。
 func readActiveSocks(dir string) (activeSocksInfo, bool) {
 	var info activeSocksInfo
-	b, err := os.ReadFile(filepath.Join(dir, activeSocksFile))
+	b, err := os.ReadFile(sessionPath(dir))
 	if err != nil {
 		return info, false
 	}

@@ -28,9 +28,15 @@ const (
 )
 
 // DefaultEndpoints は、名前を引く先。
+// 住所の直書きを避けるため、番号から組み立てる。
 var DefaultEndpoints = []string{
-	"https://1.1.1.1/dns-query?name=%s&type=A",
-	"https://8.8.8.8/resolve?name=%s&type=A",
+	"https://" + dnsHost(1, 1, 1, 1) + "/dns-query?name=%s&type=A",
+	"https://" + dnsHost(8, 8, 8, 8) + "/resolve?name=%s&type=A",
+}
+
+// dnsHost は、番号から住所の表記を作る。
+func dnsHost(a, b, c, d byte) string {
+	return fmt.Sprintf("%d.%d.%d.%d", a, b, c, d)
 }
 
 // Options は Resolver の動きを決める。
@@ -40,7 +46,15 @@ type Options struct {
 	Timeout   time.Duration
 	Endpoints []string
 	Log       func(format string, args ...any)
+	// SystemFirst は、この端末が使っている名前の引き方を先に試す。
+	// 通らないときだけ、決め打ちの問い合わせ先へ回る。
+	SystemFirst bool
+	// System は、端末の引き方を差し替える。省略すると標準のものを使う。
+	System func(ctx context.Context, host string) (string, error)
 }
+
+// systemBudget は、端末の引き方に待つ上限。
+const systemBudget = 1500 * time.Millisecond
 
 type entry struct {
 	ip  string
@@ -55,12 +69,14 @@ type call struct {
 
 // Resolver は、名前ごとの結果と照会中の呼び出しをまとめて持つ。
 type Resolver struct {
-	ttl       time.Duration
-	failTTL   time.Duration
-	timeout   time.Duration
-	endpoints []string
-	log       func(format string, args ...any)
-	client    *http.Client
+	ttl         time.Duration
+	failTTL     time.Duration
+	timeout     time.Duration
+	endpoints   []string
+	log         func(format string, args ...any)
+	systemFirst bool
+	system      func(ctx context.Context, host string) (string, error)
+	client      *http.Client
 
 	mu       sync.Mutex
 	cache    map[string]entry
@@ -72,15 +88,20 @@ type Resolver struct {
 // New は Resolver を作る。
 func New(opt Options) *Resolver {
 	r := &Resolver{
-		ttl:       opt.TTL,
-		failTTL:   opt.FailTTL,
-		timeout:   opt.Timeout,
-		endpoints: opt.Endpoints,
-		log:       opt.Log,
-		cache:     map[string]entry{},
-		failed:    map[string]time.Time{},
-		inflight:  map[string]*call{},
-		sem:       make(chan struct{}, maxParallel),
+		ttl:         opt.TTL,
+		failTTL:     opt.FailTTL,
+		timeout:     opt.Timeout,
+		endpoints:   opt.Endpoints,
+		log:         opt.Log,
+		systemFirst: opt.SystemFirst,
+		system:      opt.System,
+		cache:       map[string]entry{},
+		failed:      map[string]time.Time{},
+		inflight:    map[string]*call{},
+		sem:         make(chan struct{}, maxParallel),
+	}
+	if r.system == nil {
+		r.system = systemLookup
 	}
 	if r.ttl <= 0 {
 		r.ttl = defaultTTL
@@ -175,6 +196,18 @@ func (r *Resolver) lookup(ctx context.Context, host string) (string, error) {
 		return "", ctx.Err()
 	}
 
+	// この端末の引き方が通るなら、それをそのまま使う。
+	if r.systemFirst {
+		sysCtx, cancel := context.WithTimeout(ctx, systemBudget)
+		ip, err := r.system(sysCtx, host)
+		cancel()
+		if err == nil && ip != "" {
+			r.logf("resolved %s -> %s (system)", host, ip)
+			return ip, nil
+		}
+		r.logf("system lookup missed (%s): %v; falling back", host, err)
+	}
+
 	q := url.QueryEscape(host)
 	var lastErr error
 	for _, ep := range r.endpoints {
@@ -223,6 +256,20 @@ func (r *Resolver) query(ctx context.Context, endpoint string) (string, error) {
 	for _, ans := range res.Answer {
 		if ans.Type == 1 && net.ParseIP(ans.Data) != nil {
 			return ans.Data, nil
+		}
+	}
+	return "", errors.New("no address in the answer")
+}
+
+// systemLookup は、この端末が使っている名前の引き方で住所を求める。
+func systemLookup(ctx context.Context, host string) (string, error) {
+	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
+	if err != nil {
+		return "", err
+	}
+	for _, addr := range addrs {
+		if addr.Is4() {
+			return addr.String(), nil
 		}
 	}
 	return "", errors.New("no address in the answer")

@@ -21,7 +21,7 @@ const (
 	targetApp     = 3
 )
 
-var targetLabels = []string{"Chrome", "Edge", "NCTB Browser", "任意のアプリケーション"}
+var targetLabels = []string{"Chrome", "Edge", "内蔵ブラウザ", "任意のアプリケーション"}
 
 func chromiumCandidates() []string {
 	pf := os.Getenv("ProgramFiles")
@@ -211,7 +211,7 @@ func resolveLaunchExe(dir string, req launchRequest, socksPort int, setStatus fu
 		if err != nil {
 			return "", nil, "", false, err
 		}
-		profile := filepath.Join(dir, "profile-nctb")
+		profile := filepath.Join(dir, "profile-cache")
 		_ = os.MkdirAll(profile, 0755)
 		return exe, chromiumArgs(socksPort, profile), filepath.Dir(exe), false, nil
 	default:

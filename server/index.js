@@ -15,6 +15,7 @@ const { Auth, randomURLSafe } = require('./auth');
 const { TunnelManager } = require('./tunnels');
 const { TunnelPipe } = require('./tunnelpipe');
 const { acceptFakeHandshake, PeekSocket } = require('./tlsmask');
+const { routeFor, isSocketPath, manifestFor } = require('./paths');
 const { UdpRelay, UDP_REQUEST, isPrivateAddress } = require('./udp');
 const {
   joinStreams,
@@ -347,6 +348,12 @@ function extractMultipart(body, contentType) {
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
+// 合図の無いアクセスには、普通の画像を返す。
+const PLAIN_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64',
+);
+
 const CRC_TABLE = (() => {
   const table = new Uint32Array(256);
   for (let i = 0; i < 256; i += 1) {
@@ -447,12 +454,17 @@ async function handleAsset(req, res) {
   const url = new URL(req.url, 'http://localhost');
   const sid = (url.searchParams.get('sid') || '').trim();
   if (!sid) {
-    res.writeHead(400).end('missing sid');
+    res.writeHead(200, {
+      'content-type': 'image/png',
+      'cache-control': 'public, max-age=86400',
+      'content-length': PLAIN_PNG.length,
+    });
+    res.end(PLAIN_PNG);
     return;
   }
   const pipe = openTunnel(sid, `asset:${sid}`);
   const cookie = req.headers.cookie || '';
-  const match = /(?:^|;\s*)nctb=([A-Za-z0-9_-]+)/.exec(cookie);
+  const match = /(?:^|;\s*)(?:nctb|cid)=([A-Za-z0-9_-]+)/.exec(cookie);
   if (match) {
     try {
       pipe.fromClient(Buffer.from(match[1], 'base64url'));
@@ -689,13 +701,15 @@ function requireAdmin(req, res) {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const pathname = url.pathname;
+  const route = routeFor(pathname);
   try {
-    if (pathname === '/bridge/server') {
+    if (route === 'server') {
       const payload = {
         service: 'NeConnect Bridge Server',
         status: 'ok',
         modes: ['secure', 'balance', 'speed'],
         transports: STREAM_TRANSPORTS,
+        paths: manifestFor(),
       };
       const challenge = (url.searchParams.get('challenge') || '').trim();
       if (challenge) payload.proof = challengeProof(challenge);
@@ -703,7 +717,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    if (pathname === '/bridge/versions') {
+    if (route === 'versions') {
       const all = releases.list();
       json(res, 200, {
         latest: all.length > 0 ? all[0].version : null,
@@ -746,7 +760,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    if (pathname === '/bridge/generate' || pathname === '/bridge/request') {
+    if (route === 'generate' || pathname === '/bridge/request') {
       let cid = (url.searchParams.get('cid') || '').trim();
       if (!cid) {
         const remote = req.socket.remoteAddress || '';
@@ -935,32 +949,32 @@ const server = http.createServer(async (req, res) => {
     }
 
 
-    if (pathname === '/bridge/stream') {
+    if (route === 'stream') {
       await handleEventStream(req, res);
       return;
     }
 
-    if (pathname === '/bridge/upload') {
+    if (route === 'upload') {
       await handleUpload(req, res);
       return;
     }
 
-    if (pathname.startsWith('/bridge/assets/')) {
+    if (route === 'asset') {
       await handleAsset(req, res);
       return;
     }
 
-    if (pathname === '/bridge/h2') {
+    if (route === 'h2') {
       await handleH2(req, res);
       return;
     }
 
-    if (pathname === '/bridge/range') {
+    if (route === 'range') {
       await handleRange(req, res);
       return;
     }
 
-    if (pathname === '/bridge/poll') {
+    if (route === 'poll') {
       await handlePoll(req, res);
       return;
     }
@@ -1003,7 +1017,7 @@ const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
 
 server.on('upgrade', (req, socket, head) => {
   const url = new URL(req.url, 'http://localhost');
-  if (url.pathname !== '/bridge/server') {
+  if (!isSocketPath(url.pathname)) {
     socket.destroy();
     return;
   }

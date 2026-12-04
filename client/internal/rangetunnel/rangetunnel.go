@@ -3,6 +3,7 @@ package rangetunnel
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"neconnectbridge/internal/browser"
 	"neconnectbridge/internal/endpoint"
 )
 
@@ -80,7 +82,7 @@ func (c *Conn) Read(p []byte) (int, error) {
 					c.idleWait = idleWaitMax
 				}
 			}
-			time.Sleep(c.idleWait)
+			time.Sleep(jitter(c.idleWait))
 			continue
 		}
 		c.idleWait = 0
@@ -99,9 +101,9 @@ func (c *Conn) fetch() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", endpoint.UserAgent)
 	req.Header.Set("Accept", "application/octet-stream")
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-", c.readOffset))
+	browser.Apply(req, "", browser.Asset)
 	resp, err := c.client.Do(req)
 	if err != nil {
 		return nil, err
@@ -142,7 +144,6 @@ func (c *Conn) Write(p []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	req.Header.Set("User-Agent", endpoint.UserAgent)
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/*", c.writeOffset, c.writeOffset+int64(len(p))-1))
@@ -200,6 +201,22 @@ func (c *Conn) SetReadDeadline(t time.Time) error  { return nil }
 func (c *Conn) SetWriteDeadline(t time.Time) error { return nil }
 
 type tunnelAddr string
+
+// jitter は、待ち時間を 0.7〜1.3 倍の間でばらつかせる。
+// 同じ間隔で続けて問い合わせる形にしないため。
+func jitter(d time.Duration) time.Duration {
+	if d <= 0 {
+		return d
+	}
+	var b [1]byte
+	_, _ = rand.Read(b[:])
+	factor := 70 + int(b[0])*60/256
+	out := d * time.Duration(factor) / 100
+	if out <= 0 {
+		return d
+	}
+	return out
+}
 
 func (a tunnelAddr) Network() string { return "https" }
 func (a tunnelAddr) String() string  { return string(a) }

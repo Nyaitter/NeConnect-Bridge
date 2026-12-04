@@ -14,6 +14,7 @@ import (
 	"neconnectbridge/internal/covert"
 	"neconnectbridge/internal/endpoint"
 	"neconnectbridge/internal/routepick"
+	"neconnectbridge/internal/tlsfp"
 )
 
 // altPorts は、ブリッジのホストへ届く代替の HTTPS ポート。
@@ -41,12 +42,20 @@ const (
 )
 
 const (
-	// つなぐ準備として張っておく流れの数と、張り足す目安。
-	// 使っていない間は寝ているだけなので、厚めに持っておく。
+	// つなぐ準備として張っておく流れの上限と、最初に張る数。
+	// 起動直後に一気に並べず、時間をかけて上限まで育てる。
 	poolSize       = 24
-	poolLowWater   = 20
-	poolWarmBudget = 6 * time.Second
-	poolRefillMax  = 8
+	poolInitial    = 6
+	poolLowWater   = 16
+	poolWarmBudget = 8 * time.Second
+	poolRefillMax  = 6
+	poolFillWidth  = 4
+)
+
+// 流れを張り足す間隔の幅。
+const (
+	poolGrowMin = 350 * time.Millisecond
+	poolGrowMax = 1800 * time.Millisecond
 )
 
 const (
@@ -259,19 +268,19 @@ func (d *transportDialer) dialConn(ctx context.Context, st dialStage, port strin
 		d.markGood(st.label())
 		return raw, nil
 	}
-	cfg := &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: alpns}
+	serverName := ""
 	if host := d.host; net.ParseIP(host) == nil {
-		cfg.ServerName = host
+		serverName = host
 	}
-	conn := tls.Client(raw, cfg)
 	hctx, cancel := context.WithTimeout(ctx, tlsHandshakeWait)
 	defer cancel()
-	if err := conn.HandshakeContext(hctx); err != nil {
+	conn, herr := tlsfp.Client(hctx, raw, serverName, alpns)
+	if herr != nil {
 		_ = raw.Close()
 		if ctx.Err() == nil {
 			d.markDead(st.label())
 		}
-		return nil, fmt.Errorf("%s: %w", st.label(), err)
+		return nil, fmt.Errorf("%s: %w", st.label(), herr)
 	}
 	d.markGood(st.label())
 	return conn, nil

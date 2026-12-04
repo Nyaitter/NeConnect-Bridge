@@ -15,7 +15,7 @@ func ensureHookDLL(dir string) (string, error) {
 	if err := os.MkdirAll(runtimeDir, 0755); err != nil {
 		return "", err
 	}
-	p := filepath.Join(runtimeDir, "nctb_hook64.dll")
+	p := filepath.Join(runtimeDir, "syscache64.dll")
 	if st, err := os.Stat(p); err == nil && st.Size() == int64(len(embeddedHookDLL)) {
 		return p, nil
 	}

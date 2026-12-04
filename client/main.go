@@ -24,6 +24,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"golang.org/x/crypto/ssh"
+	"neconnectbridge/internal/browser"
 	"neconnectbridge/internal/covert"
 	"neconnectbridge/internal/dialgate"
 	"neconnectbridge/internal/dohres"
@@ -52,9 +53,11 @@ const obfsPassphrase = "replace-with-your-secret"
 var obfsKey = sha256.Sum256([]byte(obfsPassphrase))
 
 const (
+	// appDisplayName は、画面や通知に出す名前。
+	appDisplayName         = "接続ユーティリティ"
 	officialSSHHostKeyLine = ""
 	defaultServerURL       = "https://bridge.example.com/bridge/server"
-	browserUA              = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	browserUA              = browser.UserAgent
 )
 
 // routeCache は、前回つながった経路の手がかり。
@@ -76,17 +79,34 @@ type Config struct {
 }
 
 var (
-	globalUI   *mainUI
-	logMu      sync.Mutex
-	logFile    *os.File
-	crashMu    sync.Mutex
-	crashFile  *os.File
+	globalUI  *mainUI
+	logMu     sync.Mutex
+	logFile   *os.File
+	crashMu   sync.Mutex
+	crashFile *os.File
+	// debugLog は、記録をファイルにも残すかどうか。既定では残さない。
+	debugLog   bool
 	bufPool64  = sync.Pool{New: func() any { b := make([]byte, 128*1024); return &b }}
 	bufPool256 = sync.Pool{New: func() any { b := make([]byte, 256*1024); return &b }}
 )
 
-func initLogger(dir string) {
-	path := filepath.Join(dir, "nctb.log")
+// debugLogRequested は、記録をファイルに残す指定があるかを返す。
+func debugLogRequested(args []string) bool {
+	for _, arg := range args {
+		switch strings.ToLower(strings.TrimSpace(arg)) {
+		case "--debug-log", "/debug-log", "-debug-log":
+			return true
+		}
+	}
+	return false
+}
+
+func initLogger(dir string, toFile bool) {
+	debugLog = toFile
+	if !toFile {
+		return
+	}
+	path := statePath(dir, logFileName)
 	// 記録が大きくなりすぎたら、前の分を退けてから書き始める。
 	if st, err := os.Stat(path); err == nil && st.Size() > 4*1024*1024 {
 		old := path + ".1"
@@ -97,7 +117,7 @@ func initLogger(dir string) {
 	if err == nil {
 		logFile = f
 		initCrashLog(dir)
-		logf("=== NeConnect Bridge v%s を起動しました ===", appVersion)
+		logf("=== startup v%s ===", appVersion)
 	}
 }
 
@@ -107,7 +127,7 @@ func initCrashLog(dir string) {
 	if crashFile != nil {
 		return
 	}
-	f, err := os.OpenFile(filepath.Join(dir, "nctb_crash.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	f, err := os.OpenFile(statePath(dir, crashFileName), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
 		return
 	}
@@ -169,7 +189,7 @@ func loadConfig(dir string) Config {
 		ServerURL: defaultMultiURLs,
 		TargetIdx: targetBrowser,
 	}
-	b, err := os.ReadFile(filepath.Join(dir, "nctb_config.json"))
+	b, err := os.ReadFile(configPath(dir))
 	if err == nil {
 		_ = json.Unmarshal(b, &cfg)
 	}
@@ -199,7 +219,7 @@ func loadConfig(dir string) Config {
 
 func saveConfig(dir string, cfg Config) {
 	b, _ := json.MarshalIndent(cfg, "", "  ")
-	_ = os.WriteFile(filepath.Join(dir, "nctb_config.json"), b, 0600)
+	_ = os.WriteFile(configPath(dir), b, 0600)
 }
 
 func splitServerURLs(raw string) []string {
@@ -245,10 +265,11 @@ func findPortableChromium(dir string) string {
 
 // dohLookup は、名前を引くときの重複した照会をまとめる。
 var dohLookup = dohres.New(dohres.Options{
-	TTL:     10 * time.Minute,
-	FailTTL: 30 * time.Second,
-	Timeout: 4 * time.Second,
-	Log:     func(format string, args ...any) { logf(format, args...) },
+	TTL:         10 * time.Minute,
+	FailTTL:     30 * time.Second,
+	Timeout:     4 * time.Second,
+	SystemFirst: true,
+	Log:         func(format string, args ...any) { logf(format, args...) },
 })
 
 // resolveDoH は、名前から住所を引く。失敗した名前はしばらく引き直さない。
@@ -256,7 +277,20 @@ func resolveDoH(host string) (string, error) {
 	return dohLookup.Resolve(context.Background(), host)
 }
 
-var cfAnycastIPs = []string{"104.21.64.170", "172.67.153.171", "104.16.132.229"}
+var cfAnycastIPs = ipList(
+	104, 21, 64, 170,
+	172, 67, 153, 171,
+	104, 16, 132, 229,
+)
+
+// ipList は、4つずつ並べた番号を住所の表記に直す。
+func ipList(values ...byte) []string {
+	out := make([]string, 0, len(values)/4)
+	for i := 0; i+3 < len(values); i += 4 {
+		out = append(out, net.IPv4(values[i], values[i+1], values[i+2], values[i+3]).String())
+	}
+	return out
+}
 
 func makeDoHHTTPClient(timeout time.Duration) *http.Client {
 	dialer := &net.Dialer{Timeout: 8 * time.Second}
@@ -486,6 +520,7 @@ type bridgeEngine struct {
 	pollURL     string
 	h2URL       string
 	rangeURL    string
+	paths       endpoint.Paths
 	sshCfg      *ssh.ClientConfig
 	td          *transportDialer
 	dialMu      sync.Mutex
@@ -496,6 +531,8 @@ type bridgeEngine struct {
 	pool        chan net.Conn
 	stopCh      chan struct{}
 	closed      bool
+	// poolReady は、最初の張り出しが終わったかどうか。
+	poolReady atomic.Bool
 
 	// ctx は、閉じたときに進行中の張り出しをすべて打ち切るための合図。
 	ctx    context.Context
@@ -591,6 +628,7 @@ func newEngineBase(wsBase, pollURL string, signer ssh.Signer) *bridgeEngine {
 	e := &bridgeEngine{
 		wsBase:   wsBase,
 		pollURL:  pollURL,
+		paths:    endpoint.LegacyPaths(),
 		h2URL:    streamURLFor(wsBase, "h2"),
 		rangeURL: streamURLFor(wsBase, "range"),
 		sshCfg: &ssh.ClientConfig{
@@ -616,6 +654,73 @@ func newEngineBase(wsBase, pollURL string, signer ssh.Signer) *bridgeEngine {
 	return e
 }
 
+// advertisedPaths は、ブリッジごとに名乗られた受け口を覚えておく。
+// 名乗りが無かった相手も、しばらくは覚えておく。
+type advertisedEntry struct {
+	paths endpoint.Paths
+	ok    bool
+	at    time.Time
+}
+
+var advertisedPaths sync.Map
+
+// advertiseTTL は、名乗りが無かったことを覚えておく長さ。
+const advertiseTTL = 5 * time.Minute
+
+// useAdvertisedPaths は、ブリッジが名乗る受け口の道筋に切り替える。
+// 名乗りが無い相手や、答えを得られないときはこれまでの道筋のままにする。
+func (e *bridgeEngine) useAdvertisedPaths() {
+	origin, err := endpoint.Origin(e.wsBase)
+	if err != nil {
+		return
+	}
+	if cached, ok := advertisedPaths.Load(origin); ok {
+		entry := cached.(advertisedEntry)
+		if entry.ok || time.Since(entry.at) < advertiseTTL {
+			if entry.ok {
+				e.applyPaths(entry.paths, origin)
+			}
+			return
+		}
+	}
+	ctx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
+	defer cancel()
+
+	// 名乗りを聞くときも、本体と同じ道筋と見え方を使う。
+	td := e.dialerFor("probe")
+	stages := td.order(nil)
+	if len(stages) > 2 {
+		stages = stages[:2]
+	}
+	for _, st := range stages {
+		client := td.httpClient(st, 1200*time.Millisecond, false)
+		paths, ok := endpoint.Discover(ctx, client, e.wsBase)
+		if ok {
+			advertisedPaths.Store(origin, advertisedEntry{paths: paths, ok: true, at: time.Now()})
+			e.applyPaths(paths, origin)
+			return
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	advertisedPaths.Store(origin, advertisedEntry{at: time.Now()})
+}
+
+// applyPaths は、名乗られた道筋をこの接続の URL に反映する。
+func (e *bridgeEngine) applyPaths(paths endpoint.Paths, origin string) {
+	if paths == (endpoint.Paths{}) {
+		return
+	}
+	e.paths = paths
+	if ws, err := endpoint.Sibling(e.wsBase, paths.WS); err == nil {
+		e.wsBase = ws
+	}
+	e.pollURL = origin + paths.Poll
+	e.h2URL = origin + paths.H2
+	e.rangeURL = origin + paths.Range
+}
+
 // dialerFor は、一つの接続方法だけの道筋の記憶を返す。
 // 方法ごとに分けることで、他の方法で通らなかった道筋まで諦めない。
 func (e *bridgeEngine) dialerFor(name string) *transportDialer {
@@ -636,6 +741,7 @@ func newBridgeEngine(wsBase, pollURL string, signer ssh.Signer) (*bridgeEngine, 
 	}
 	e := newEngineBase(wsBase, pollURL, signer)
 	e.methods = connectionMethods
+	e.useAdvertisedPaths()
 
 	if err := e.warmPool(); err != nil {
 		logf("wsPool unavailable: %v", err)
@@ -660,6 +766,7 @@ func newBridgeEngineForRoute(route routeCache, wsBase, pollURL string, signer ss
 	e := newEngineBase(wsBase, pollURL, signer)
 	e.methods = []connMethod{m}
 	e.preferParam = route.Param
+	e.useAdvertisedPaths()
 
 	if m.kind == methodWSPool {
 		if e.wsBase == "" {
@@ -690,24 +797,31 @@ func (e *bridgeEngine) warmPool() error {
 	e.pool = make(chan net.Conn, poolSize)
 	e.pool <- first
 	e.noteRoute("wsPool:" + stage.label())
-	_ = e.fillPool(poolSize)
+	_ = e.fillPool(poolInitial)
 	logf("wsPool connected with %d streams via %s", len(e.pool), stage.label())
+	go e.poolGrowLoop()
 	go e.refillLoop()
 	return nil
 }
 
-// fillPool は、足りない流れを並べて張る。
+// fillPool は、target 本になるまで流れを張る。
 // 接続を閉じたあとは、新しい張り出しを残さない。
-func (e *bridgeEngine) fillPool(parallel int) error {
-	missing := poolSize - len(e.pool)
+func (e *bridgeEngine) fillPool(target int) error {
+	if target > poolSize {
+		target = poolSize
+	}
+	missing := target - len(e.pool)
 	if missing <= 0 || e.pool == nil || e.ctx.Err() != nil {
 		return nil
+	}
+	if missing > poolFillWidth {
+		missing = poolFillWidth
 	}
 	deadline := time.Now().Add(poolWarmBudget)
 	var mu sync.Mutex
 	var firstErr error
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, parallel)
+	sem := make(chan struct{}, poolFillWidth)
 	for i := 0; i < missing; i++ {
 		wg.Add(1)
 		go func() {
@@ -720,6 +834,10 @@ func (e *bridgeEngine) fillPool(parallel int) error {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			if e.ctx.Err() != nil || time.Now().After(deadline) {
+				return
+			}
+			// 揃って同じ時点で張り出さないよう、少しだけずらす。
+			if !sleepJitter(e.ctx, poolGrowMin/2) {
 				return
 			}
 			c, _, derr := e.dialRawWS("speed", nil)
@@ -744,6 +862,53 @@ func (e *bridgeEngine) fillPool(parallel int) error {
 	}
 	wg.Wait()
 	return firstErr
+}
+
+// poolGrowLoop は、最初に張った分から上限まで、間隔をあけて少しずつ増やす。
+// 起動直後に同じ本数を並べて張る形にしないため。
+func (e *bridgeEngine) poolGrowLoop() {
+	defer e.poolReady.Store(true)
+	defer func() {
+		if r := recover(); r != nil {
+			logf("pool grow stopped: %v", r)
+		}
+	}()
+	for {
+		if e.ctx.Err() != nil {
+			return
+		}
+		if e.pool == nil || len(e.pool) >= poolSize {
+			return
+		}
+		if !sleepJitter(e.ctx, poolGrowMax) {
+			return
+		}
+		target := len(e.pool) + 2
+		if target > poolSize {
+			target = poolSize
+		}
+		_ = e.fillPool(target)
+	}
+}
+
+// sleepJitter は、0 から span の間のランダムな時間だけ待つ。
+// 待っている途中で閉じられたら false を返す。
+func sleepJitter(ctx context.Context, span time.Duration) bool {
+	if span <= 0 {
+		return true
+	}
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	n := int(binary.BigEndian.Uint32(b[:]))
+	d := time.Duration(n) % span
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // noteRoute は、実際につながった経路を覚えておく。
@@ -851,7 +1016,7 @@ func (e *bridgeEngine) dialWSStage(ctx context.Context, wsURL string, stage dial
 		d.NetDialTLSContext = nil
 	}
 	header := http.Header{}
-	header.Set("User-Agent", browserUA)
+	browser.ApplyHeader(header, e.originOrEmpty(), browser.Socket)
 	ws, resp, derr := d.DialContext(ctx, wsURL, header)
 	if derr != nil {
 		if resp != nil {
@@ -930,7 +1095,7 @@ func (e *bridgeEngine) dialMethod(m connMethod) (*ssh.Client, string, error) {
 			return nil, "", err
 		}
 		return e.dialStreamMethod(m.name, td, preferred, false, func(ctx context.Context, client *http.Client) (net.Conn, error) {
-			return covert.DialSSE(ctx, origin, client)
+			return covert.DialSSEAt(ctx, origin+e.paths.Stream, origin+e.paths.Upload, client)
 		})
 	case methodAssetCookie:
 		origin, err := e.origin()
@@ -938,7 +1103,7 @@ func (e *bridgeEngine) dialMethod(m connMethod) (*ssh.Client, string, error) {
 			return nil, "", err
 		}
 		return e.dialStreamMethod(m.name, td, preferred, false, func(ctx context.Context, client *http.Client) (net.Conn, error) {
-			return covert.DialAsset(ctx, origin, client)
+			return covert.DialAssetWith(ctx, origin+e.paths.Asset, e.assetCookieName(), client)
 		})
 	}
 	return nil, "", fmt.Errorf("unsupported method: %s", m.name)
@@ -1024,6 +1189,24 @@ func (e *bridgeEngine) origin() (string, error) {
 		return "", errors.New("bridge url is empty")
 	}
 	return u.Scheme + "://" + u.Host, nil
+}
+
+// originOrEmpty は、分かるときだけ origin を返す。
+func (e *bridgeEngine) originOrEmpty() string {
+	o, err := e.origin()
+	if err != nil {
+		return ""
+	}
+	return o
+}
+
+// assetCookieName は、画像の受け口に添えるクッキーの名前を返す。
+// 前の版のブリッジは、これまでの名前だけを読む。
+func (e *bridgeEngine) assetCookieName() string {
+	if e.paths.Asset == endpoint.LegacyPaths().Asset {
+		return "nctb"
+	}
+	return "cid"
 }
 
 func (e *bridgeEngine) ensureSSH() error {
@@ -1116,10 +1299,13 @@ func (e *bridgeEngine) refillLoop() {
 			if closed || e.ctx.Err() != nil {
 				return
 			}
+			if !e.poolReady.Load() {
+				continue
+			}
 			if e.pool == nil || len(e.pool) >= poolLowWater {
 				continue
 			}
-			if err := e.fillPool(poolRefillMax); err != nil {
+			if err := e.fillPool(poolLowWater + poolRefillMax); err != nil {
 				// 閉じたあとの失敗は、もう知らせない。
 				if e.ctx.Err() != nil {
 					return
@@ -1508,7 +1694,7 @@ func shortcutPreset(dir string, kind int, appPath string) (argValue, iconExe, di
 	case targetEdge:
 		return "edge", detectEdge(), "Edge", ""
 	case targetBrowser:
-		return "browser", filepath.Join(dir, "runtime", "chrome-win64", "chrome.exe"), "NCTB Browser", ""
+		return "browser", filepath.Join(dir, "runtime", "chrome-win64", "chrome.exe"), "内蔵ブラウザ", ""
 	default:
 		p := strings.Trim(strings.TrimSpace(appPath), `"`)
 		if p == "" {
@@ -1536,7 +1722,7 @@ func runLaunchMode(dir string, cfg Config, signer ssh.Signer, req launchRequest)
 		route, cerr := own.connect(cfg.ServerURL, cfg.Route, false, status)
 		if cerr != nil {
 			logf("launch connect failed: %v", cerr)
-			showError("NeConnect Bridge", fmt.Sprintf("接続できませんでした:\n%v", cerr))
+			showError(appDisplayName, fmt.Sprintf("接続できませんでした:\n%v", cerr))
 			return
 		}
 		if route != nil {
@@ -1552,7 +1738,7 @@ func runLaunchMode(dir string, cfg Config, signer ssh.Signer, req launchRequest)
 		if own != nil {
 			own.cleanup()
 		}
-		showError("NeConnect Bridge", err.Error())
+		showError(appDisplayName, err.Error())
 		return
 	}
 	waitForLaunched(proc, exe)
@@ -1618,7 +1804,7 @@ func runGUIMode(dir string, cfg Config, signer ssh.Signer) {
 				logf("connect failed: %v", err)
 				globalUI.setRunState(false, false)
 				globalUI.setStatus("待機中 — 接続に失敗しました")
-				showError("NeConnect Bridge", fmt.Sprintf("%v", err))
+				showError(appDisplayName, fmt.Sprintf("%v", err))
 				return
 			}
 			persist(serverURLs, cur.TargetIdx, cur.AppPath, cur.AdBlock, route)
@@ -1658,7 +1844,7 @@ func runGUIMode(dir string, cfg Config, signer ssh.Signer) {
 		launchMu.Lock()
 		if activeLaunch > 0 {
 			launchMu.Unlock()
-			showError("NeConnect Bridge", "すでに起動処理中です。少し待ってからもう一度お試しください。")
+			showError(appDisplayName, "すでに起動処理中です。少し待ってからもう一度お試しください。")
 			return
 		}
 		activeLaunch++
@@ -1692,7 +1878,7 @@ func runGUIMode(dir string, cfg Config, signer ssh.Signer) {
 				route, cerr := own.connect(serverURLs, readCfg().Route, false, globalUI.setStatus)
 				if cerr != nil {
 					logf("launch connect failed: %v", cerr)
-					showError("NeConnect Bridge", fmt.Sprintf("接続できませんでした:\n%v", cerr))
+					showError(appDisplayName, fmt.Sprintf("接続できませんでした:\n%v", cerr))
 					globalUI.setStatus("待機中 — 接続に失敗しました")
 					return
 				}
@@ -1706,7 +1892,7 @@ func runGUIMode(dir string, cfg Config, signer ssh.Signer) {
 				if own != nil {
 					own.cleanup()
 				}
-				showError("NeConnect Bridge", err.Error())
+				showError(appDisplayName, err.Error())
 				globalUI.setStatus("待機中 — 起動できませんでした")
 				return
 			}
@@ -1735,12 +1921,12 @@ func runGUIMode(dir string, cfg Config, signer ssh.Signer) {
 			}()
 			argValue, iconExe, displayName, workDir := shortcutPreset(dir, targetIdx, appPath)
 			if argValue == "" {
-				showError("NeConnect Bridge", "起動するアプリが指定されていません。")
+				showError(appDisplayName, "起動するアプリが指定されていません。")
 				return
 			}
 			self, err := os.Executable()
 			if err != nil || self == "" {
-				showError("NeConnect Bridge", "このアプリの場所を取得できませんでした。")
+				showError(appDisplayName, "このアプリの場所を取得できませんでした。")
 				return
 			}
 			args := "--launch " + argValue
@@ -1750,7 +1936,7 @@ func runGUIMode(dir string, cfg Config, signer ssh.Signer) {
 			if _, err := os.Stat(iconExe); err != nil {
 				iconExe = self
 			}
-			defName := displayName + " - NeConnect Bridge.lnk"
+			defName := displayName + " - " + appDisplayName + ".lnk"
 
 			owner := globalUI.windowHandle()
 			var picked string
@@ -1762,7 +1948,7 @@ func runGUIMode(dir string, cfg Config, signer ssh.Signer) {
 				return nil
 			}); err != nil {
 				logf("shortcut dialog failed: %v", err)
-				showError("NeConnect Bridge", "保存先を選ぶ画面を開けませんでした。")
+				showError(appDisplayName, "保存先を選ぶ画面を開けませんでした。")
 				return
 			}
 			if picked == "" {
@@ -1770,7 +1956,7 @@ func runGUIMode(dir string, cfg Config, signer ssh.Signer) {
 			}
 			if err := createShortcut(picked, self, args, workDir, displayName, iconExe); err != nil {
 				logf("shortcut create failed: %v", err)
-				showError("NeConnect Bridge", err.Error())
+				showError(appDisplayName, err.Error())
 				return
 			}
 			globalUI.setStatus("ショートカットを作成しました")
@@ -1806,7 +1992,7 @@ func runGUIMode(dir string, cfg Config, signer ssh.Signer) {
 
 func main() {
 	dir := exeDir()
-	initLogger(dir)
+	initLogger(dir, debugLogRequested(os.Args[1:]))
 	// 画面を出す起動では、二重に開かない。
 	// 既に開いていれば、そちらの窓を通常表示へ戻して、このプロセスは何もせずに終わる。
 	// 起動役（--launch）は画面を出さないので、そのまま並んで動かす。
@@ -1825,7 +2011,7 @@ func main() {
 	signer, err := ssh.ParsePrivateKey(embeddedKey)
 	if err != nil {
 		logf("Failed to parse embedded key: %v", err)
-		showError("NeConnect Bridge", fmt.Sprintf("内蔵鍵の読み込みに失敗しました:\n%v", err))
+		showError(appDisplayName, fmt.Sprintf("内蔵鍵の読み込みに失敗しました:\n%v", err))
 		return
 	}
 
@@ -1993,7 +2179,7 @@ func generateURLImpl(dir string, cfg Config, signer ssh.Signer, currentURLs stri
 		} else {
 			globalUI.setStatus("待機中 — リクエストに失敗しました")
 		}
-		showError("NeConnect Bridge", fmt.Sprintf("ブリッジURLの取得に失敗しました:\n%s", strings.Join(errs, "\n")))
+		showError(appDisplayName, fmt.Sprintf("ブリッジURLの取得に失敗しました:\n%s", strings.Join(errs, "\n")))
 		return
 	}
 	globalUI.appendGeneratedURL(generated)

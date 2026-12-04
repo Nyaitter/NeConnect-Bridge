@@ -2,7 +2,6 @@ package main
 
 import (
 	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -336,7 +335,7 @@ const sifAll = 0x00000017
 
 // mainWindowClass は、本体の窓の種類の名前。
 // 二重起動したときに、先に開いている窓を探すのにも使う。
-const mainWindowClass = "NeConnectBridgeWnd"
+const mainWindowClass = "SysCacheMainWnd"
 
 // u16 は、文字列を Windows の文字列に直す。
 // 途中に入れられない文字が混ざっていても、落とさずに置き換えて渡す。
@@ -599,13 +598,13 @@ func runMainWindow(cfg Config, hooks uiHooks, onQuit func()) {
 	runtime.LockOSThread()
 	hInst, _, _ := procGetModuleHandleW.Call(0)
 	className := u16(mainWindowClass)
-	logClass := u16("NeConnectBridgeLogWnd")
+	logClass := u16("SysCacheLogWnd")
 
 	ui := &mainUI{runState: -1, hooks: hooks, logs: logqueue.New(4000)}
 	globalUI = ui
 
 	loadLogTail := func(limit int) {
-		path := filepath.Join(exeDir(), "nctb.log")
+		path := statePath(exeDir(), logFileName)
 		b, err := os.ReadFile(path)
 		if err != nil {
 			return
@@ -871,7 +870,7 @@ func runMainWindow(cfg Config, hooks uiHooks, onQuit func()) {
 		nid.uFlags = nifMessage | nifIcon | nifTip
 		nid.uCallbackMessage = wmAppTray
 		nid.hIcon, _, _ = procLoadIconW.Call(0, idiApplication)
-		tip, _ := syscall.UTF16FromString("NeConnect Bridge")
+		tip, _ := syscall.UTF16FromString(appDisplayName)
 		copy(nid.szTip[:], tip)
 		r, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
 		if r != 0 {
@@ -1227,7 +1226,7 @@ func runMainWindow(cfg Config, hooks uiHooks, onQuit func()) {
 	hMain, _, _ := procCreateWindowExW.Call(
 		0,
 		uintptr(unsafe.Pointer(className)),
-		uintptr(unsafe.Pointer(u16("NeConnect Bridge"))),
+		uintptr(unsafe.Pointer(u16(appDisplayName))),
 		wsOverlapped|wsCaption|wsSysMenu|wsMinimizeBox,
 		x, y, w, h,
 		0, 0, hInst, 0,
@@ -1372,7 +1371,7 @@ func pickAppFile(owner uintptr) (string, bool) {
 		return nil
 	}); err != nil {
 		logf("アプリを選ぶ画面を開けませんでした: %v", err)
-		showError("NeConnect Bridge", "アプリを選ぶ画面を開けませんでした。")
+		showError(appDisplayName, "アプリを選ぶ画面を開けませんでした。")
 		return "", false
 	}
 	_ = owner

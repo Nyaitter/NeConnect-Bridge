@@ -11,9 +11,22 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"neconnectbridge/internal/browser"
 )
 
-const ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+// 続きが無いときの待ちは、少しずつばらつかせる。
+const (
+	idleWaitMin = 15 * time.Millisecond
+	idleWaitMax = 90 * time.Millisecond
+)
+
+func idleWait() time.Duration {
+	var b [1]byte
+	_, _ = rand.Read(b[:])
+	span := int(idleWaitMax - idleWaitMin)
+	return idleWaitMin + time.Duration(int(b[0])*span/256)
+}
 
 type ClientConn struct {
 	baseURL string
@@ -38,7 +51,7 @@ func Dial(ctx context.Context, baseURL string, client *http.Client) (*ClientConn
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", ua)
+	browser.Apply(req, "", browser.API)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -75,7 +88,7 @@ func (c *ClientConn) Read(p []byte) (int, error) {
 			cancel()
 			return 0, err
 		}
-		req.Header.Set("User-Agent", ua)
+		browser.Apply(req, "", browser.API)
 		resp, err := c.client.Do(req)
 		if err != nil {
 			cancel()
@@ -98,6 +111,8 @@ func (c *ClientConn) Read(p []byte) (int, error) {
 		}
 		if len(data) > 0 {
 			c.rBuf.Write(data)
+		} else {
+			time.Sleep(idleWait())
 		}
 	}
 	return c.rBuf.Read(p)
@@ -114,8 +129,8 @@ func (c *ClientConn) Write(p []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	req.Header.Set("User-Agent", ua)
 	req.Header.Set("Content-Type", "application/octet-stream")
+	browser.Apply(req, "", browser.Upload)
 	resp, err := c.client.Do(req)
 	if err != nil {
 		return 0, err
@@ -139,7 +154,7 @@ func (c *ClientConn) Close() error {
 	go func() {
 		req, err := http.NewRequest("POST", c.baseURL+"?sid="+c.sid+"&op=close", nil)
 		if err == nil {
-			req.Header.Set("User-Agent", ua)
+			browser.Apply(req, "", browser.API)
 			if resp, err := c.client.Do(req); err == nil {
 				_ = resp.Body.Close()
 			}
